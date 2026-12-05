@@ -9,7 +9,7 @@ enum class Piece {
     fun opposite(): Piece = if (this == WHITE) BLACK else WHITE
 }
 
-class Position (val file: Int, val rank: Int){
+data class Position (val file: Int, val rank: Int){
     // Stored as 1..8 (how a human would see it)
     constructor(pos: String): this(
         pos[0].lowercaseChar() - 'a' + 1,
