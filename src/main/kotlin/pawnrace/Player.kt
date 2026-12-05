@@ -41,9 +41,9 @@ class Player(val piece: Piece, var opponent: Player? = null){
         getAllPawns(game).none { abs(it.file - pos.file) == 1}
 
 
-    fun makeMove(game: Game): Move? {
+    fun makeMove(game: Game, timeLimitMs: Long = 4900L): Move? {
         val start = System.nanoTime()
-        val timeLimit = 4_900_000_000L
+        val timeLimit = timeLimitMs * 1_000_000L
         val deadline = start + timeLimit
 
         val validMoves = orderMoves(game, getAllValidMoves(game))
