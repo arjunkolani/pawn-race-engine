@@ -37,25 +37,29 @@ class PawnRace {
 
     // Now you may construct your initial board
     // TODO Completed: Initialise the board state
-      val board = Board(gaps[0] - 'a' + 1, gaps[1] - 'a' + 1)
+      val whiteGap = gaps[0] - 'a' + 1
+      val blackGap = gaps[1] - 'a' + 1
+      val white = Player(Piece.WHITE)
+      val black = Player(Piece.BLACK, white)
+      white.opponent = black
+      val game = Game(Board(whiteGap, blackGap), white)
+
+      val engine: Engine = BitboardEngine()
+      engine.reset(whiteGap, blackGap)
+
+      val timeLimitMs = 4900L
 
     // If you are the white player, you are now allowed to move
     // you may send your move, once you have decided what it will be, with output.println(move)
     // for example: output.println("axb4")
     // TODO Completed: White player should decide what move to make and send it
-      val myPiece = if (colour == 'W') Piece.WHITE else Piece.BLACK
-      val player = Player(myPiece, null)
-      val opponent = Player(myPiece.opposite(), player)
-      player.opponent = opponent
-      var game = Game(board, player)
-      if (player.piece== Piece.WHITE){
-          val move = player.makeMove(game)
+      if (colour == 'W'){
+          val move = engine.findBestMove(timeLimitMs)
+          game.applyMove(move)
+          engine.applyMove(move)
           output.println(move)
           println(game.board)
 
-      }
-      else{
-          game = Game(board, opponent)
       }
 
       // After point, you may create a loop which waits to receive the other players move
@@ -74,7 +78,8 @@ class PawnRace {
     */
       while (!game.over()){
           println("Your possible moves are: ")
-          println(opponent.getAllValidMoves(game))
+          println(game.moves(game.player.piece))
+
           var inpStr = input.readLine()
           var inpMove = game.parseMove(inpStr)
           while (inpMove==null){
@@ -83,20 +88,16 @@ class PawnRace {
               inpMove = game.parseMove(inpStr)
           }
           game.applyMove(inpMove)
+          engine.applyMove(inpMove)
           println(game.board)
 
-
-          if(game.over()){
-              continue
-          }
-          else{
-              val move = player.makeMove(game)
+          if (!game.over()){
+              val move = engine.findBestMove(timeLimitMs)
+              game.applyMove(move)
+              engine.applyMove(move)
               output.println(move)
-              if (move != null) {
-                  println("I played: $move")
-                  println(game.board)
-
-              }
+              println("Engine played: $move")
+              println(game.board)
           }
       }
 
