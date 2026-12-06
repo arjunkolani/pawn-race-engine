@@ -115,8 +115,9 @@ class BitboardEngine(private val useTT: Boolean = true) : Engine {
             }
             depth++
         }
-        println(depth)
-        println(if (board.whiteToMove) bestEval else -bestEval) // Prints out positive score for White advantage, negative score for Black advantage
+        // Prints were used in debugging
+        //println(depth)
+        //println(if (board.whiteToMove) bestEval else -bestEval) // Prints out positive score for White advantage, negative score for Black advantage
         return bestMove
     }
 
