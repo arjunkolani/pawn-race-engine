@@ -1,6 +1,7 @@
 package pawnrace
 
-class BitboardEngine: Engine {
+class BitboardEngine(private val useTT: Boolean = true) : Engine {
+
     companion object {
         // Important to not use Integer.MIN_VALUE as calling -Integer.MIN_VALUE overflows to Integer.MIN_VALUE
         const val WIN = 1_000_000
@@ -10,6 +11,25 @@ class BitboardEngine: Engine {
         val BLACK_PASSED_MASK = LongArray(64)
 
         val RANK_WEIGHTS = intArrayOf(0, 1, 2, 5, 7, 9, 100, 100) // Used in evaluation function
+
+        // Zobrist hashing keys
+        private val ZOBRIST_RNG = kotlin.random.Random(0xFFFL)
+        private val WHITE_PAWN_KEYS = LongArray(64) { ZOBRIST_RNG.nextLong() }
+        private val BLACK_PAWN_KEYS = LongArray(64) { ZOBRIST_RNG.nextLong() }
+
+        // Rank of en-pessant square is implied by side to move
+        private val EP_FILE_KEYS = LongArray(8) { ZOBRIST_RNG.nextLong() }
+        private val SIDE_TO_MOVE_KEY = ZOBRIST_RNG.nextLong()
+
+        // Size of table is a power of 2, so index % TT_SIZE == index and TT_MASK
+        private const val TT_SIZE = 1 shl 20
+        private const val TT_MASK = TT_SIZE - 1L
+
+        // Types of flags used in transposition table for whether evaluation stored is exact, a lowerbound or an upperbound
+        private const val TT_EMPTY: Byte = 0
+        private const val TT_EXACT: Byte = 1
+        private const val TT_LOWERBOUND: Byte = 2
+        private const val TT_UPPERBOUND: Byte = 3
 
         init {
             // Populate the mask arrays with the bitboard mask for passed pawns at that square
@@ -40,15 +60,26 @@ class BitboardEngine: Engine {
             }
         }
     }
-    override val name: String = "Bitboard"
+
+    override val name: String = if (useTT) "Bitboard+TT" else "Bitboard"
 
     private lateinit var board: Bitboard
     private var deadline: Long = 0L
     private var timeUp: Boolean = false
     private var nodes: Long = 0L
 
+    // Parallel arrays of primitives (apart from ttBestMove for now) - so data is stored contiguously which prevents cache misses and carries less object memory overhead
+    private val ttKeys = LongArray(TT_SIZE)
+    private val ttDepth = ByteArray(TT_SIZE)
+    private val ttEval = IntArray(TT_SIZE)
+    private val ttFlag = ByteArray(TT_SIZE)
+    private val ttBestMove = arrayOfNulls<Move>(TT_SIZE)
+
     override fun reset(whiteGap: Int, blackGap: Int) {
         board = Bitboard.fromGaps(whiteGap, blackGap)
+        if (useTT) {
+            ttFlag.fill(TT_EMPTY)
+        }
     }
 
     override fun applyMove(move: Move) {
@@ -61,7 +92,7 @@ class BitboardEngine: Engine {
         nodes = 0L
 
         val validMoves = orderMoves(board.generateMoves())
-        if (validMoves.isEmpty()){
+        if (validMoves.isEmpty()) {
             error("No legal moves")
         }
 
@@ -70,16 +101,16 @@ class BitboardEngine: Engine {
 
         var depth = 1
         // TODO: Deal with forced draw leading to infinite depth before timing out
-        while (true){
+        while (true) {
             val result = searchRoot(depth, bestMove, validMoves)
-            if (!result.completed){
+            if (!result.completed) {
                 depth--
                 break
             }
             bestMove = result.bestMove
             bestEval = result.eval
 
-            if (bestEval == WIN || bestEval == LOSS){
+            if (bestEval == WIN || bestEval == LOSS) {
                 break
             }
             depth++
@@ -88,7 +119,37 @@ class BitboardEngine: Engine {
         println(if (board.whiteToMove) bestEval else -bestEval) // Prints out positive score for White advantage, negative score for Black advantage
         return bestMove
     }
-    private fun searchRoot(depth: Int, previousBest: Move, legalMoves: List<Move>): RootResult{
+
+    // Computes a 64-bit Zobrist hash of current board by XORing keys baseed on features of the board
+    private fun computeHash(): Long {
+        var hash = 0L
+
+        var wp = board.whitePawns
+        while (wp != 0L) {
+            val sq = wp.countTrailingZeroBits()
+            hash = hash xor WHITE_PAWN_KEYS[sq]
+            wp = wp and (wp - 1)
+        }
+
+        var bp = board.blackPawns
+        while (bp != 0L) {
+            val sq = bp.countTrailingZeroBits()
+            hash = hash xor BLACK_PAWN_KEYS[sq]
+            bp = bp and (bp - 1)
+        }
+
+        if (!board.whiteToMove) {
+            hash = hash xor SIDE_TO_MOVE_KEY
+        }
+
+        if (board.epSquare != -1) {
+            hash = hash xor EP_FILE_KEYS[board.epSquare % 8]
+        }
+
+        return hash
+    }
+
+    private fun searchRoot(depth: Int, previousBest: Move, legalMoves: List<Move>): RootResult {
         val moves = legalMoves.toMutableList()
         moves.remove(previousBest)
         moves.addFirst(previousBest)
@@ -96,7 +157,7 @@ class BitboardEngine: Engine {
         var alpha = LOSS
         val beta = WIN
         var bestMove = previousBest
-        for (move in moves){
+        for (move in moves) {
             val oldWhitePawns = board.whitePawns
             val oldBlackPawns = board.blackPawns
             val oldWhiteToMove = board.whiteToMove
@@ -110,11 +171,11 @@ class BitboardEngine: Engine {
             board.whiteToMove = oldWhiteToMove
             board.epSquare = oldEpSquare
 
-            if (timeUp){
+            if (timeUp) {
                 return RootResult(alpha, bestMove, completed = false)
             }
 
-            if (eval > alpha){
+            if (eval > alpha) {
                 alpha = eval
                 bestMove = move
             }
@@ -130,22 +191,46 @@ class BitboardEngine: Engine {
             return 0
         }
 
-        if (board.hasWhiteWon() || board.hasBlackWon()){
+        if (board.hasWhiteWon() || board.hasBlackWon()) {
             return evaluate()
         }
 
-        if (depth == 0){
+        if (depth == 0) {
             return quiescence(alpha, beta)
         }
 
+        var hash = 0L
+        var index = 0
+        var ttMove: Move? = null
+
+        if (useTT) {
+            hash = computeHash()
+            index = (hash and TT_MASK).toInt()
+
+            if (ttFlag[index] != TT_EMPTY && ttKeys[index] == hash) {
+                // Still use cached best move even if depth calculated was too low - as it helps for move-ordering to make alpha-beta pruning most efficient
+                ttMove = ttBestMove[index]
+                if (ttDepth[index] >= depth) {
+                    val eval = ttEval[index]
+                    when (ttFlag[index]) {
+                        TT_EXACT -> return eval
+                        TT_LOWERBOUND -> if (eval >= beta) return eval
+                        TT_UPPERBOUND -> if (eval <= alpha) return eval
+                    }
+                }
+            }
+        }
+
+
         val moves = board.generateMoves()
-        if (moves.isEmpty()){
+        if (moves.isEmpty()) {
             // Stalemate
             return 0
         }
 
         var alphaVar = alpha
-        for (move in orderMoves(moves)){
+        var bestMove: Move? = null // required to fill up transposition table
+        for (move in orderMoves(moves, ttMove)) {
             val oldWhitePawns = board.whitePawns
             val oldBlackPawns = board.blackPawns
             val oldWhiteToMove = board.whiteToMove
@@ -159,24 +244,40 @@ class BitboardEngine: Engine {
             board.whiteToMove = oldWhiteToMove
             board.epSquare = oldEpSquare
 
-            if (timeUp){
+            if (timeUp) {
                 return 0
-            }
-
-            if (eval >= beta){
-                return eval
             }
 
             if (eval > alphaVar) {
                 alphaVar = eval
+                bestMove = move
+                // This is a beta cutoff - can stop searching as opponent can make a better move earlier on
+                // We don't return, just break, so that we still save the value to the transposition table
+                if (alphaVar >= beta) {
+                    break
+                }
             }
+        }
+
+        // We store result in Transposition Table
+        if (useTT && !timeUp) {
+            val flag = when {
+                alphaVar <= alpha -> TT_UPPERBOUND // no move beat alpha
+                alphaVar >= beta -> TT_LOWERBOUND // beta cutoff - we only know true eval is bounded below by alphaVar
+                else -> TT_EXACT
+            }
+            ttKeys[index] = hash
+            ttDepth[index] = depth.toByte()
+            ttEval[index] = alphaVar
+            ttFlag[index] = flag
+            ttBestMove[index] = bestMove
         }
 
         return alphaVar
 
     }
 
-    private fun quiescence(alpha: Int, beta: Int): Int{
+    private fun quiescence(alpha: Int, beta: Int): Int {
         if (checkTime()) {
             return 0
         }
@@ -186,14 +287,17 @@ class BitboardEngine: Engine {
         }
 
         val prevEval = evaluate()
-        if (prevEval >= beta){
+        if (prevEval >= beta) {
             return prevEval
         }
 
         var alphaVar = maxOf(alpha, prevEval)
 
-        val chaoticMoves = board.generateMoves().filter {
-            move -> move.type != MoveType.PEACEFUL || isPassedPawn(Bitboard.positionToSquare(move.from), move.piece == Piece.WHITE)
+        val chaoticMoves = board.generateMoves().filter { move ->
+            move.type != MoveType.PEACEFUL || isPassedPawn(
+                Bitboard.positionToSquare(move.from),
+                move.piece == Piece.WHITE
+            )
         }
 
         for (move in orderMoves(chaoticMoves)) {
@@ -229,7 +333,7 @@ class BitboardEngine: Engine {
 
     }
 
-    private fun evaluate(): Int{
+    private fun evaluate(): Int {
         // Returns evaluation from player to move's perspective (positive means advantage for player to move)
         if (board.hasWhiteWon()) {
             return if (board.whiteToMove) WIN else LOSS
@@ -245,7 +349,7 @@ class BitboardEngine: Engine {
         var whiteFurthestPassed = 0
         var whitePassedCount = 0
         var whiteQuality = 0
-        while (wp != 0L){
+        while (wp != 0L) {
             val sq = wp.countTrailingZeroBits()
             val rank = (sq / 8) + 1
 
@@ -264,7 +368,7 @@ class BitboardEngine: Engine {
         var blackFurthestPassed = 0
         var blackPassedCount = 0
         var blackQuality = 0
-        while (bp != 0L){
+        while (bp != 0L) {
             val sq = bp.countTrailingZeroBits()
             val rank = 8 - (sq / 8)
 
@@ -300,25 +404,27 @@ class BitboardEngine: Engine {
     private fun isPassedPawn(sq: Int, isWhite: Boolean): Boolean {
         return if (isWhite) {
             (WHITE_PASSED_MASK[sq] and board.blackPawns) == 0L
-        } else{
+        } else {
             (BLACK_PASSED_MASK[sq] and board.whitePawns) == 0L
         }
     }
 
-    private fun scoreMove(move: Move): Int{
-        return if ((move.piece == Piece.WHITE && move.to.rank == 8) || (move.piece == Piece.BLACK && move.to.rank == 1)){
+    private fun scoreMove(move: Move, ttMove: Move? = null): Int {
+        // Cached best move more likely to be the best
+        if (move == ttMove) return 20_000
+        return if ((move.piece == Piece.WHITE && move.to.rank == 8) || (move.piece == Piece.BLACK && move.to.rank == 1)) {
             10_000
-        } else if (isPassedPawn(Bitboard.positionToSquare(move.from), move.piece == Piece.WHITE)){
+        } else if (isPassedPawn(Bitboard.positionToSquare(move.from), move.piece == Piece.WHITE)) {
             5_000
         } else if (move.type == MoveType.CAPTURE || move.type == MoveType.EN_PASSANT) {
             3_000
-        } else{
+        } else {
             0
         }
     }
 
-    private fun orderMoves(moves: List<Move>): List<Move>{
-        return moves.sortedByDescending { scoreMove(it) }
+    private fun orderMoves(moves: List<Move>, ttMove: Move? = null): List<Move> {
+        return moves.sortedByDescending { scoreMove(it, ttMove) }
     }
 
     private fun checkTime(): Boolean {
